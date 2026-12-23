@@ -1,0 +1,249 @@
+{
+  "name": "Tabela de preços: PDF para planilha",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Tabela de preços do fornecedor",
+        "formDescription": "Envie o PDF e receba a planilha com produto, variação e preço.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "data",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".pdf",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1",
+      "name": "Enviar PDF",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "b7c1f0a2-6a0e-4d7e-9c11-3f0c5a7e2711"
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "data",
+        "options": {
+          "joinPages": false,
+          "keepSource": "both"
+        }
+      },
+      "id": "a2",
+      "name": "Extrair texto por página",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "document",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "models/gemini-3.6-flash"
+        },
+        "text": "Você recebe a tabela de preços de um fornecedor em PDF.\nSua tarefa é COPIAR os preços, não interpretar nem corrigir.\n\nRegras:\n1. Crie um item para cada combinação de produto e variação que tenha um campo de preço, mesmo quando o campo diz \"sob consulta\" ou tem só um traço.\n2. Copie o preço exatamente como está impresso, com pontos e vírgulas, sem \"R$\". Se um valor parecer errado, copie assim mesmo.\n3. Não calcule, não some IPI, não aplique desconto e não invente valores que não aparecem no PDF.\n4. Se o nome do produto só aparece na primeira linha de um grupo, repita o nome nas linhas seguintes do mesmo grupo, inclusive quando o grupo continua na página seguinte.\n5. Tabelas com várias colunas de preço (por exemplo, uma por tecido) geram um item por coluna.\n6. Se houver um preço riscado e outro em vigor, use o preço em vigor em \"preco_impresso\" e o riscado em \"preco_riscado\".\n7. Leia também as páginas que são imagem escaneada.\n8. Avisos e erratas que mudam ou limitam um preço vão em \"avisos\", um por aviso. Não aplique o aviso no item. Condições gerais de venda não são avisos.\n\nResponda só com um JSON, sem texto antes ou depois, neste formato:\n{\n  \"itens\": [{\n    \"pagina\": 2,                    // página do PDF onde o preço está impresso, começando em 1\n    \"codigo\": \"ABC-01\",\n    \"produto\": \"\",                  // nome do produto, sem a descrição\n    \"configuracao\": \"\",             // tamanho, módulo ou modelo, como \"3 lugares\"; vazio se não houver\n    \"medidas\": \"\",                  // como impressas; vazio se não houver\n    \"acabamento\": \"\",               // tecido, madeira, cor ou material daquele preço, como \"Grade 2\" ou \"Nogueira\"\n    \"preco_impresso\": \"1.234,00\",   // ou o texto que está no lugar do preço\n    \"preco_riscado\": \"\",            // vazio se não houver\n    \"observacao\": \"\"                // nota ligada a este preço, como a validade de uma promoção; vazio se não houver\n  }],\n  \"avisos\": [{\n    \"pagina\": 4,\n    \"codigo\": \"ABC-01\",\n    \"acabamento\": \"\",               // com o mesmo nome usado nos itens\n    \"tipo\": \"preco_corrigido\",      // preco_corrigido: o impresso está errado e este vale agora | preco_futuro: muda em uma data | outro: por exemplo, fim de linha\n    \"preco\": \"\",                    // preço citado no aviso; vazio se não houver\n    \"texto\": \"\"                     // texto completo do aviso\n  }]\n}",
+        "inputType": "binary",
+        "binaryPropertyName": "data",
+        "simplify": false,
+        "options": {
+          "maxOutputTokens": 60000
+        }
+      },
+      "id": "a4",
+      "name": "IA copia os preços (Gemini)",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// A IA copiou os preços. Aqui, regras fixas conferem o que ela devolveu.\nconst resposta = $input.first().json;\nconst paginas = $('Extrair texto por página').first().json.text;\n\nconst candidato = (resposta.candidates || [])[0];\nif (!candidato) throw new Error('A IA não devolveu resposta. Execute de novo.');\nif (candidato.finishReason && candidato.finishReason !== 'STOP') {\n  throw new Error('A resposta da IA veio incompleta (' + candidato.finishReason + '). Execute de novo.');\n}\nconst saida = candidato.content.parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('');\n// Pega só o JSON, mesmo que venha com texto em volta.\nconst { itens, avisos } = JSON.parse(saida.slice(saida.indexOf('{'), saida.lastIndexOf('}') + 1));\n\n// ---------- funções de apoio ----------\nconst simples = (t) => String(t || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');\nconst limpo = (t) => String(t || '').replace(/R\\$/g, '').replace(/\\*/g, '').trim();\n\nconst semPonto = (t) => String(t || '').replace(/^\\*\\s*/, '').trim().replace(/\\.$/, '');\n\n// \"9.870,00\" vira 9870. \"2.350\" vira 2350, e não 2,35.\nfunction paraNumero(t) {\n  const s = limpo(t);\n  if (!/^(\\d{1,3}(\\.\\d{3})+|\\d+)(,\\d{2})?$/.test(s)) return null;\n  return Number(s.replace(/\\./g, '').replace(',', '.'));\n}\nconst PRECO_NO_TEXTO = /(?<![\\d.,\\/-])(?:\\d{1,3}(?:\\.\\d{3})+(?:,\\d{2})?|\\d+,\\d{2})(?![\\d\\/-]|[.,]\\d)/g;\n\n// Todos os valores com cara de preço que existem no texto de cada página.\nconst restantes = paginas.map((t) => (t.match(PRECO_NO_TEXTO) || []));\nconst temTexto = (pagina) => (paginas[pagina - 1] || '').trim().length > 50;\n// Procura o valor na página e o \"gasta\", para um preço não justificar dois itens.\nfunction achouNaPagina(pagina, valor) {\n  const lista = restantes[pagina - 1] || [];\n  const i = lista.indexOf(limpo(valor));\n  if (i < 0) return false;\n  lista.splice(i, 1);\n  return true;\n}\n\n// ---------- 1. converter e procurar cada preço no PDF ----------\nconst linhas = itens.map((item) => {\n  const l = {\n    codigo: String(item.codigo || '').trim(),\n    produto: String(item.produto || '').trim(),\n    acabamento: String(item.acabamento || '').replace(/\\*/g, '').trim(),\n    configuracao: String(item.configuracao || '').trim(),\n    medidas: String(item.medidas || '').trim(),\n    pagina: Number(item.pagina),\n    impresso: limpo(item.preco_impresso),\n    preco: paraNumero(item.preco_impresso),\n    revisar: [],\n    notas: [],\n  };\n  if (item.observacao) l.notas.push(semPonto(item.observacao));\n\n  if (l.preco === null) {\n    if (/consulta/i.test(l.impresso)) l.semPreco = 'Preço sob consulta';\n    else if (/^[-–—]+$/.test(l.impresso)) l.semPreco = 'Não disponível nesta variação';\n    else l.revisar.push('Não entendi o preço \"' + l.impresso + '\"');\n  } else {\n    if (l.preco <= 0) l.revisar.push('Preço zerado');\n    if (!l.impresso.includes(',')) l.notas.push('Impresso sem centavos');\n    if (temTexto(l.pagina) && !achouNaPagina(l.pagina, l.impresso)) {\n      l.revisar.push('Este preço não foi encontrado no texto da página ' + l.pagina);\n    }\n  }\n  if (!temTexto(l.pagina)) l.revisar.push('Página escaneada: conferir com o PDF');\n  if (item.preco_riscado) {\n    l.notas.push('Preço riscado: ' + limpo(item.preco_riscado));\n    achouNaPagina(l.pagina, item.preco_riscado);\n  }\n  if (!l.codigo || !l.produto) l.revisar.push('Falta código ou produto');\n  return l;\n});\n\n// ---------- 2. duplicados e preços fora do padrão ----------\nconst vistos = new Set();\nconst porCodigo = {};\nfor (const l of linhas) {\n  const chave = [l.codigo, l.configuracao, l.acabamento].map(simples).join('|');\n  if (vistos.has(chave)) l.revisar.push('Linha repetida');\n  vistos.add(chave);\n  if (l.preco !== null) (porCodigo[l.codigo] = porCodigo[l.codigo] || []).push(l);\n}\nfor (const grupo of Object.values(porCodigo)) {\n  // Compara cada preço com o do meio entre as variações do mesmo código.\n  const ordenados = grupo.map((l) => l.preco).sort((a, b) => a - b);\n  const meio = ordenados[Math.floor(ordenados.length / 2)];\n  // As grades de tecido sobem de preço: a Grade 3 não deve custar menos que a 2.\n  let anterior = 0;\n  const grade = (l) => Number((l.acabamento.match(/^Grade (\\d)$/i) || [])[1] || 0);\n  for (const l of [...grupo].sort((a, b) => grade(a) - grade(b))) {\n    const foraDoMeio = grupo.length >= 3 && (l.preco < meio * 0.4 || l.preco > meio * 2.5);\n    const foraDaOrdem = grade(l) > 0 && l.preco < anterior;\n    if (foraDoMeio || foraDaOrdem) l.revisar.push('Preço fora do padrão deste código: conferir também as variações vizinhas');\n    else if (grade(l) > 0) anterior = l.preco;\n  }\n}\n\n// ---------- 3. aplicar as correções escritas no próprio PDF ----------\nconst extras = [];\nfor (const aviso of avisos || []) {\n  if (aviso.preco && temTexto(aviso.pagina) && !achouNaPagina(aviso.pagina, aviso.preco)) {\n    aviso.suspeito = true;\n  }\n  const alvos = linhas.filter((l) => simples(l.codigo) === simples(aviso.codigo) && simples(l.acabamento) === simples(aviso.acabamento));\n  const novo = paraNumero(aviso.preco);\n  if (alvos.length !== 1 || aviso.suspeito || (aviso.tipo === 'preco_corrigido' && novo === null)) {\n    extras.push({ codigo: aviso.codigo, produto: '(aviso do fornecedor)', acabamento: aviso.acabamento, configuracao: '', medidas: '', pagina: aviso.pagina, impresso: limpo(aviso.preco), preco: null, revisar: ['Aviso não aplicado, resolver à mão: ' + aviso.texto], notas: [] });\n    continue;\n  }\n  const l = alvos[0];\n  if (aviso.tipo === 'preco_corrigido') {\n    l.notas.push('Corrigido pelo aviso da página ' + aviso.pagina + '. Valor impresso na tabela: ' + l.impresso);\n    l.preco = novo;\n    l.corrigido = true;\n  } else {\n    l.notas.push(semPonto(aviso.texto));\n  }\n}\n\n// ---------- 4. preços que estão no PDF e a IA não trouxe ----------\nrestantes.forEach((lista, i) => {\n  for (const valor of lista) {\n    extras.push({ codigo: '', produto: '(preço sem produto)', acabamento: '', configuracao: '', medidas: '', pagina: i + 1, impresso: valor, preco: null, revisar: ['Este valor está no PDF e não entrou em nenhuma linha'], notas: [] });\n  }\n});\n\n// ---------- 5. montar a planilha ----------\nreturn [...linhas, ...extras].map((l) => {\n  let situacao = 'OK';\n  if (l.corrigido) situacao = 'Corrigido';\n  if (l.semPreco) situacao = 'Sem preço';\n  if (l.revisar.length) situacao = 'Revisar';\n  return {\n    json: {\n      'Código': l.codigo,\n      'Produto': l.produto,\n      'Variação': [l.configuracao, l.acabamento].filter((t) => t && t !== 'Única').join(' | '),\n      'Preço (R$)': l.preco === null ? '' : l.preco,\n      'Situação': situacao,\n      'Observação': [...l.revisar, l.semPreco, ...l.notas].filter(Boolean).join('. '),\n      'Medidas (cm)': l.medidas,\n      'Página': l.pagina,\n      'Preço impresso': l.impresso,\n    },\n  };\n});\n"
+      },
+      "id": "a5",
+      "name": "Conferir com regras",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "binaryPropertyName": "data",
+        "options": {
+          "fileName": "tabela-de-precos.xlsx",
+          "sheetName": "Preços"
+        }
+      },
+      "id": "a6",
+      "name": "Gerar planilha",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "respondWith": "returnBinary",
+        "completionTitle": "Planilha pronta",
+        "completionMessage": "Confira primeiro as linhas com a situação Revisar.",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "a7",
+      "name": "Baixar planilha",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        0
+      ],
+      "webhookId": "b7c1f0a2-6a0e-4d7e-9c11-3f0c5a7e2712"
+    },
+    {
+      "parameters": {
+        "content": "## 1. Entrada\nO PDF é lido de duas formas: o texto de cada página, por regra, e o arquivo inteiro, pela IA.",
+        "height": 190,
+        "width": 400
+      },
+      "id": "s0",
+      "name": "Nota 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -210
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. IA\nCopia os preços num formato fixo, inclusive da página escaneada. Não corrige nada.",
+        "height": 190,
+        "width": 220
+      },
+      "id": "s1",
+      "name": "Nota 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        400,
+        -210
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Regras\nConfere cada preço contra o texto do PDF, marca o que é suspeito e aplica as correções do fornecedor.",
+        "height": 190,
+        "width": 240
+      },
+      "id": "s2",
+      "name": "Nota 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        640,
+        -210
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4. Saída\nA pessoa confere primeiro as linhas marcadas como Revisar.",
+        "height": 190,
+        "width": 420
+      },
+      "id": "s3",
+      "name": "Nota 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        900,
+        -210
+      ]
+    }
+  ],
+  "connections": {
+    "Enviar PDF": {
+      "main": [
+        [
+          {
+            "node": "Extrair texto por página",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extrair texto por página": {
+      "main": [
+        [
+          {
+            "node": "IA copia os preços (Gemini)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IA copia os preços (Gemini)": {
+      "main": [
+        [
+          {
+            "node": "Conferir com regras",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conferir com regras": {
+      "main": [
+        [
+          {
+            "node": "Gerar planilha",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gerar planilha": {
+      "main": [
+        [
+          {
+            "node": "Baixar planilha",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
