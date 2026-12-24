@@ -10,7 +10,7 @@ Protótipo em n8n que lê a tabela de preços de um fornecedor em PDF e gera uma
 2. **Extrair texto por página:** o n8n extrai o texto do PDF, sem IA.
 3. **IA copia os preços (Gemini):** o modelo lê o PDF inteiro, inclusive páginas escaneadas, e devolve os preços exatamente como estão impressos, em JSON.
 4. **Conferir com regras:** um código converte os preços em números, procura cada um no texto da página, marca o que é suspeito e aplica as correções publicadas pelo fornecedor.
-5. **Gerar planilha:** cria o arquivo Excel.
+5. **Gerar planilha:** cria o arquivo Excel, com as linhas marcadas como Revisar no topo e o resto na ordem do PDF.
 6. **Baixar planilha:** devolve o arquivo para quem enviou o PDF.
 
 ## Colunas da planilha
